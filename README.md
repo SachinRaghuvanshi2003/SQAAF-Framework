@@ -2,7 +2,41 @@
 
 A Flask application for a school's internal SQAAF workflow: school-shared assessment, private evidence storage, improvement actions and domain-level reporting.
 
-## Run locally
+## Deploy free without a credit card (GitHub → EthioDeploy)
+
+EthioDeploy currently advertises a free Flask/Python plan that deploys from GitHub without a payment card. Its published free limits are **one project, 256 MB RAM, 0.5 CPU, a 512 MB managed PostgreSQL or MySQL database, and sleep after 30 minutes without traffic**. A sleeping app wakes on the next request. Its terms say there is no guaranteed uptime SLA, so use it for a prototype/demo and assess the provider before putting real school data there.
+
+1. Sign in at https://ethiodeploy.com/ using GitHub.
+2. Create a new project and select this repository.
+3. Select branch `feat/schoolquality-os-ui` while testing the PR, or `main` after the PR is merged.
+4. Add the managed **PostgreSQL** database add-on. The platform supplies `DATABASE_URL`.
+5. Set the start command to `gunicorn --preload app:app`. Keep one Gunicorn worker on the 256 MB plan.
+6. Set `SECRET_KEY` to a long random value and set `FORCE_HTTPS=1`.
+7. Deploy. The platform rebuilds after pushes to the connected branch and gives the project an HTTPS `.ethiodeploy.app` address.
+
+The application converts the provider's `postgres://` URL to `postgresql+psycopg://`, matching the included psycopg v3 driver.
+
+### Evidence file persistence on the free plan
+
+The host documents that application disk is cleared on each deployment. To avoid losing evidence uploads, the application now stores uploaded file bytes in PostgreSQL by default. The free database is only 512 MB, so this is suitable for small pilot files—not a large document archive. Set `S3_BUCKET`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_DEFAULT_REGION` and `S3_ENDPOINT_URL` to use a private S3-compatible bucket instead. Monitor database usage and keep backups.
+
+### Existing uploaded files
+
+If the old deployment's local files are still accessible and the same database has been migrated, run:
+
+```bash
+flask --app app migrate-local-uploads-to-database
+```
+
+For existing local files that should be moved into S3/R2, configure the S3 variables and run:
+
+```bash
+flask --app app migrate-uploads-to-s3
+```
+
+Files already erased by an ephemeral hosting provider cannot be recovered.
+
+## Local development
 
 ```bash
 python -m venv .venv
@@ -11,37 +45,11 @@ pip install -r requirements.txt
 python app.py
 ```
 
-Open http://localhost:5000 and create a school workspace. The first registrant becomes **School Admin**. Other staff can join the same workspace using the invitation code shown to the school admin on the overview page. Assessment entries, evidence records and action items are shared at school level.
+Open http://localhost:5000 and create a school workspace. The first registrant becomes **School Admin**. Colleagues can join with the invitation code shown on the dashboard. Without `DATABASE_URL`, local development uses SQLite.
 
-## Deploy on Render
+## Other hosting
 
-1. Create a Render PostgreSQL database and connect its **internal** connection URL as `DATABASE_URL`.
-2. Set `SECRET_KEY` to a long random value.
-3. Create a **private** S3-compatible bucket in AWS S3 or Cloudflare R2. Keep public access disabled.
-4. Configure these web-service environment variables:
-   - `S3_BUCKET`: bucket name.
-   - `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`: credentials restricted to this bucket and its objects.
-   - `AWS_DEFAULT_REGION`: AWS region (for Cloudflare R2, use `auto`).
-   - `S3_ENDPOINT_URL`: leave unset for AWS S3; for R2 use `https://<account-id>.r2.cloudflarestorage.com`.
-5. Create a Render web service from this repository using the included `render.yaml`, or configure build command `pip install -r requirements.txt` and start command `gunicorn --preload app:app`.
-
-The app runs an idempotent schema upgrade before Gunicorn workers start. The upgrade adds school tenant IDs to the earlier schema and backfills existing rows. Each pre-existing user is assigned a separate school workspace to avoid accidentally combining unrelated accounts with matching school names. Existing users can later share their workspace invitation code with colleagues.
-
-## Existing local uploads
-
-The old deployment may have evidence files on its local filesystem. After configuring the same persistent volume or local upload directory and S3/R2 credentials, run:
-
-```bash
-flask --app app migrate-uploads-to-s3
-```
-
-The command moves available local files to the private bucket and updates their database records. Files that are already missing from an ephemeral Render filesystem cannot be recovered by the application.
-
-## Storage behavior
-
-- When `S3_BUCKET` is configured, uploads are stored as private S3/R2 objects and downloads are streamed through the authenticated Flask application. No public object URLs are generated.
-- On Render, uploads are rejected with a clear configuration message when object storage is not configured; they are never silently written to an ephemeral disk.
-- Outside Render, local storage is available for development only.
+The included `render.yaml` remains available for Render. For Render, set PostgreSQL `DATABASE_URL` and a secure `SECRET_KEY`. To use private S3/R2 storage, also set the S3 environment variables.
 
 ## Product and data boundaries
 
@@ -49,4 +57,5 @@ The command moves available local files to the private bucket and updates their 
 - Indicator examples are illustrative starter prompts, not the complete official SQAAF instrument. Verify the current CBSE framework and configure it before a real assessment.
 - Internal levels and progress metrics are not CBSE scores, certifications or predictions.
 - Evidence mapping and authenticity require human verification.
-- Before onboarding real schools, complete a security/privacy review, define retention and deletion processes, enable database backups, and add stronger administrative controls such as member removal and invitation-code rotation.
+- School-level tenancy is implemented, but fine-grained staff permissions, CSRF protection, audit trails, retention/deletion workflows and a complete security/privacy review are still needed before storing sensitive school/student data.
+- Do not use a new/no-SLA free hosting provider for confidential school records without first reviewing its terms, security controls, hosting region, backup process and applicable privacy obligations.
