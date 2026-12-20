@@ -4,7 +4,7 @@ services:
     runtime: python
     buildCommand: pip install -r requirements.txt
     startCommand: gunicorn --preload app:app
-    plan: starter
+    plan: free
     envVars:
       - key: SECRET_KEY
         generateValue: true
@@ -17,6 +17,6 @@ services:
       - key: AWS_SECRET_ACCESS_KEY
         sync: false
       - key: AWS_DEFAULT_REGION
-        sync: false
+        value: auto
       - key: S3_ENDPOINT_URL
         sync: false
