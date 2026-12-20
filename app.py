@@ -17,16 +17,20 @@ from werkzeug.security import check_password_hash, generate_password_hash
 from werkzeug.utils import secure_filename
 
 app = Flask(__name__)
+database_url = os.environ.get("DATABASE_URL", "sqlite:///schoolquality.db")
+if database_url.startswith("postgres://"):
+    database_url = database_url.replace("postgres://", "postgresql+psycopg://", 1)
+elif database_url.startswith("postgresql://"):
+    database_url = database_url.replace("postgresql://", "postgresql+psycopg://", 1)
+
 app.config.update(
     SECRET_KEY=os.environ.get("SECRET_KEY", "change-this-before-production"),
-    SQLALCHEMY_DATABASE_URI=os.environ.get(
-        "DATABASE_URL", "sqlite:///schoolquality.db"
-    ).replace("postgres://", "postgresql://", 1),
+    SQLALCHEMY_DATABASE_URI=database_url,
     SQLALCHEMY_TRACK_MODIFICATIONS=False,
     MAX_CONTENT_LENGTH=12 * 1024 * 1024,
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
-    SESSION_COOKIE_SECURE=bool(os.environ.get("RENDER")),
+    SESSION_COOKIE_SECURE=bool(os.environ.get("RENDER") or os.environ.get("FORCE_HTTPS")),
 )
 db = SQLAlchemy(app)
 
@@ -91,6 +95,8 @@ class Evidence(db.Model):
     # S3 keys are stored here when storage_backend == "s3"; legacy local names remain valid.
     stored_name = db.Column(db.String(512), nullable=False)
     storage_backend = db.Column(db.String(20), nullable=False, default="local")
+    content_type = db.Column(db.String(120), default="application/octet-stream")
+    file_data = db.Column(db.LargeBinary, nullable=True)
     domain = db.Column(db.String(120), nullable=False)
     indicator = db.Column(db.String(180), default="")
     description = db.Column(db.Text, default="")
@@ -122,33 +128,34 @@ class StorageConfigurationError(RuntimeError):
 
 
 def save_evidence_upload(file_storage, school_id, safe_filename):
-    """Store privately in S3/R2; allow local storage only outside Render."""
+    """Use private S3/R2 when configured; otherwise persist the file in PostgreSQL."""
     object_key = f"schools/{school_id}/evidence/{uuid.uuid4().hex}/{safe_filename}"
+    content_type = file_storage.mimetype or "application/octet-stream"
     if S3_BUCKET:
         s3_client().upload_fileobj(
             file_storage.stream,
             S3_BUCKET,
             object_key,
-            ExtraArgs={"ContentType": file_storage.mimetype or "application/octet-stream"},
+            ExtraArgs={"ContentType": content_type},
         )
-        return "s3", object_key
+        return "s3", object_key, None, content_type
 
-    if os.environ.get("RENDER"):
-        raise StorageConfigurationError(
-            "Persistent evidence storage is not configured. Ask the administrator "
-            "to set S3_BUCKET and S3 credentials before uploading documents."
-        )
-
-    target = os.path.realpath(os.path.join(UPLOAD_DIR, *object_key.split("/")))
-    root = os.path.realpath(UPLOAD_DIR) + os.sep
-    if not target.startswith(root):
-        raise StorageConfigurationError("Invalid evidence storage path.")
-    os.makedirs(os.path.dirname(target), exist_ok=True)
-    file_storage.save(target)
-    return "local", object_key
+    # Database-backed file storage survives hosts that erase local files on redeploy.
+    # Keep uploads small because free PostgreSQL plans have limited database capacity.
+    return "database", object_key, file_storage.read(), content_type
 
 
 def send_evidence_file(item):
+    if item.storage_backend == "database":
+        if item.file_data is None:
+            abort(404, description="Evidence file data is missing.")
+        return send_file(
+            io.BytesIO(item.file_data),
+            as_attachment=True,
+            download_name=item.filename,
+            mimetype=item.content_type or "application/octet-stream",
+        )
+
     if item.storage_backend == "s3":
         if not S3_BUCKET:
             abort(503, description="Evidence object storage is not configured.")
@@ -346,13 +353,15 @@ def evidence():
         else:
             original = secure_filename(file.filename) or "evidence"
             try:
-                backend, stored_name = save_evidence_upload(file, school_id, original)
+                backend, stored_name, file_data, content_type = save_evidence_upload(file, school_id, original)
                 db.session.add(Evidence(
                     school_id=school_id,
                     user_id=session["user_id"],
                     filename=original,
                     stored_name=stored_name,
                     storage_backend=backend,
+                    content_type=content_type,
+                    file_data=file_data,
                     domain=domain,
                     indicator=request.form.get("indicator", "").strip(),
                     description=request.form.get("description", "").strip(),
@@ -443,6 +452,8 @@ def upgrade_legacy_tenant_schema():
         "evidence": {
             "school_id": "INTEGER REFERENCES school(id)",
             "storage_backend": "VARCHAR(20) NOT NULL DEFAULT 'local'",
+            "content_type": "VARCHAR(120) DEFAULT 'application/octet-stream'",
+            "file_data": "BYTEA" if db.engine.dialect.name == "postgresql" else "BLOB",
         },
         "task": {"school_id": "INTEGER REFERENCES school(id)"},
     }
@@ -479,6 +490,29 @@ def upgrade_legacy_tenant_schema():
 def init_db():
     upgrade_legacy_tenant_schema()
     print("Database schema is ready.")
+
+
+@app.cli.command("migrate-local-uploads-to-database")
+def migrate_local_uploads_to_database():
+    """Move accessible legacy local uploads into the persistent database."""
+    moved = 0
+    missing = 0
+    for item in Evidence.query.filter_by(storage_backend="local").all():
+        source = os.path.realpath(os.path.join(UPLOAD_DIR, *item.stored_name.split("/")))
+        root = os.path.realpath(UPLOAD_DIR) + os.sep
+        if not source.startswith(root) or not os.path.isfile(source):
+            missing += 1
+            continue
+        with open(source, "rb") as stream:
+            item.file_data = stream.read()
+        item.content_type = item.content_type or "application/octet-stream"
+        item.storage_backend = "database"
+        item.stored_name = f"database/{item.school_id}/{uuid.uuid4().hex}/{item.filename}"
+        moved += 1
+        if moved % 25 == 0:
+            db.session.commit()
+    db.session.commit()
+    print(f"Moved {moved} files into the database; {missing} local files were not found.")
 
 
 @app.cli.command("migrate-uploads-to-s3")
