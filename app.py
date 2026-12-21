@@ -164,7 +164,7 @@ def send_evidence_file(item):
             payload = io.BytesIO(result["Body"].read())
         except (BotoCoreError, ClientError) as exc:
             app.logger.exception("Unable to retrieve evidence object %s", item.stored_name)
-            abort(404, description="Evidence file could not be retrieved.") from exc
+            abort(404, description="Evidence file could not be retrieved.")
         return send_file(
             payload,
             as_attachment=True,
